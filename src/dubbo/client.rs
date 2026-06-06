@@ -3,36 +3,44 @@ use std::io::Cursor;
 use std::ops::DerefMut;
 use std::sync::Arc;
 use std::time::Duration;
-use bytes::{Buf, BytesMut};
-use chrono::Utc;
+use bytes::{Buf, Bytes, BytesMut};
+use std::time::SystemTime;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{Receiver, Sender};
-use tokio::sync::mpsc::error::SendError;
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 use crate::dubbo::protocol::ProtocolEvent;
-use crate::dubbo::client::ClientEvent::{CheckTimeout, Req};
 use crate::dubbo::frame::{Request, request_id, Response};
 use crate::dubbo::framework::FrameworkShare;
 use crate::Result;
+use log::{debug, warn};
 
-
+// Flag byte layout: bit7=request, bit6=twoway, bit5=event, bit0-4=serialization(fastjson=6)
 const MAGIC: u16 = 0xdabb;
 const MAGIC_HIGH: u8 = 0xda;
 const MAGIC_LOW: u8 = 0xbb;
+// flag=0xC6 (11000110): request|twoway|fastjson, status=0x00
 const REQ_TWO_WAY_FASTJSON: u16 = 50688;
-const REQ_TWO_WAY_EVENT_FASTJSON:u16=58880;
-const LINE_BREAK:u8 = 10;
-const EVENT:[u8;9] = [0x00, 0x00, 0x00, 0x05, 0x6e, 0x75, 0x6c, 0x6c, 0x0a];
+// flag=0xE6 (11100110): request|twoway|event|fastjson, status=0x00
+const REQ_TWO_WAY_EVENT_FASTJSON: u16 = 58880;
+const LINE_BREAK: u8 = 10;
+const EVENT_BODY: &[u8] = b"\"N\"\n";
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
 
 
 pub struct Client {
     share: Arc<Share>,
-    resp_handle: JoinHandle<()>,
-    event_handle: JoinHandle<()>,
+    _resp_handle: JoinHandle<()>,
+    _event_handle: JoinHandle<()>,
 }
 
 struct Share {
@@ -56,7 +64,7 @@ impl Client {
         let share =  Arc::new(Share {
             remote_address,
             local_address,
-            last_read_time : RwLock::new(Utc::now().timestamp_millis()),
+            last_read_time : RwLock::new(now_millis()),
             read_timeout,
             event_sender,
             framework_share,
@@ -64,252 +72,336 @@ impl Client {
 
         let event_handle = handle_event(share.clone(), writer, event_receiver);
         let resp_handle = handle_resp(share.clone(), reader);
-        time_out(share.clone(), read_timeout);
 
         Ok(Client {
             share,
-            resp_handle,
-            event_handle,
+            _resp_handle: resp_handle,
+            _event_handle: event_handle,
         })
     }
 
     pub async fn write(&self, req:Request) -> Result<()> {
-        let sr = self.share.event_sender.send(ClientEvent::Req(req)).await;
-        match sr {
-            Ok(_) => Ok(()),
-            Err(e) => match e.0 {
-                Req(request) => Err(SendError(request))?,
-                _ => panic!("not reached")
-            }
-        }
+        self.share.event_sender.send(ClientEvent::Req(req)).await
+            .map_err(|_| crate::error::AppError::Custom("channel send failed".to_string()))
     }
 }
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        self.event_handle.abort();
-        self.resp_handle.abort();
-    }
-}
-
-fn time_out(share: Arc<Share>, delay:u64,) {
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(delay)).await;
-        if share.event_sender.is_closed() {
-            println!("sender is closed, may be tcp stream is close");
-            return;
-        }
-        share.event_sender.send(CheckTimeout).await.expect("check timeout send fail");
-        return;
-    });
-}
-
 
 fn handle_event(share:Arc<Share>, writer:OwnedWriteHalf, mut event_receiver:Receiver<ClientEvent>) -> JoinHandle<()> {
-    return tokio::spawn(async move {
+    tokio::spawn(async move {
         let mut stream = BufWriter::new(writer);
         loop {
-            let event: Option<ClientEvent> = event_receiver.recv().await;
-            match event {
-                Some(event) => {
+            let last_read_time = *share.last_read_time.read().await;
+            let now = now_millis();
+            let elapsed = now - last_read_time;
+            let read_timeout = share.read_timeout as i64;
+
+            // Already timed out — send heartbeat immediately without waiting for events
+            if elapsed >= read_timeout {
+                if let Err(e) = write_timeout_event(&mut stream).await {
+                    warn!("send timeout event fail:{}, closing connection", e);
+                    break;
+                }
+                *share.last_read_time.write().await.deref_mut() = now;
+                continue;
+            }
+
+            let remaining = (read_timeout - elapsed) as u64;
+
+            tokio::select! {
+                event = event_receiver.recv() => {
                     match event {
-                        Req(request) => {
+                        Some(ClientEvent::Req(request)) => {
                             let write_result = write(&mut stream, &request).await;
                             let write_result_send = match write_result {
                                 Ok(_) => share.framework_share.protocol_sender.send(ProtocolEvent::SendResult(request, None)).await,
                                 Err(e) => share.framework_share.protocol_sender.send(ProtocolEvent::SendResult(request, Some(e))).await,
                             };
                             if let Err(e) = write_result_send {
-                                println!("send write result fail:{}", e);
+                                warn!("send write result fail:{}", e);
                             }
                         }
-                        CheckTimeout => {
-                            let last_read_time = *share.last_read_time.read().await;
-                            let mut next_delay = last_read_time - Utc::now().timestamp_millis() + share.read_timeout as i64;
-
-                            println!("check read timeout:{},{},{}", last_read_time, Utc::now().timestamp_millis(), next_delay);
-
-                            if next_delay <= 0 {
-                                if let Err(e) = write_timeout_event(&mut stream).await {
-                                    println!("send timeout event fail:{}", e);
-                                }
-                                next_delay = share.read_timeout as i64;
-                            }
-                            time_out(share.clone(), next_delay as u64);
-                        }
+                        None => break,
                     }
-                },
-                None => {
-                    break;
-                },
+                }
+                _ = tokio::time::sleep(Duration::from_millis(remaining)) => {
+                    // Idle timeout triggered — send heartbeat and reset timer
+                    let now = now_millis();
+                    if let Err(e) = write_timeout_event(&mut stream).await {
+                        warn!("send timeout event fail:{}, closing connection", e);
+                        break;
+                    }
+                    *share.last_read_time.write().await.deref_mut() = now;
+                }
             }
         }
-    });
+    })
 }
 
 async fn write_timeout_event(stream:&mut BufWriter<OwnedWriteHalf>) -> io::Result<()> {
+    debug!("heartbeat: sending event to server");
     stream.write_u16(MAGIC).await?;
     stream.write_u16(REQ_TWO_WAY_EVENT_FASTJSON).await?;
     stream.write_i64(request_id()).await?;
-    stream.write_all(&EVENT).await?;
-    return stream.flush().await;
+    stream.write_i32(EVENT_BODY.len() as i32).await?;
+    stream.write_all(EVENT_BODY).await?;
+    stream.flush().await
+}
+
+/// Append a JSON-quoted string field followed by \n to the body buffer.
+fn append_json_string(buf: &mut Vec<u8>, s: &str) {
+    buf.push(b'"');
+    buf.extend_from_slice(s.as_bytes());
+    buf.push(b'"');
+    buf.push(LINE_BREAK);
 }
 
 async fn write(stream:&mut BufWriter<OwnedWriteHalf>, request:&Request) -> io::Result<()> {
+    // Build body bytes: 7 \n-separated fields in FastJSON format
+    let mut body = Vec::with_capacity(512);
+    append_json_string(&mut body, &request.dubbo_protocol_version);
+    append_json_string(&mut body, &request.service_name);
+    append_json_string(&mut body, &request.service_version);
+    append_json_string(&mut body, &request.method_name);
+    append_json_string(&mut body, &request.method_parameter_types);
+    body.extend_from_slice(request.json.as_bytes());
+    body.push(LINE_BREAK);
+    body.extend_from_slice(request.attachments.as_bytes());
+    body.push(LINE_BREAK);
+
+    // Write header + body
     stream.write_u16(MAGIC).await?;
     stream.write_u16(REQ_TWO_WAY_FASTJSON).await?;
     stream.write_i64(request.request_id).await?;
-
-    let len:usize = 7 +
-        request.dubbo_protocol_version.as_bytes().len() +
-        request.service_name.as_bytes().len() +
-        request.service_version.as_bytes().len() +
-        request.method_name.as_bytes().len() +
-        request.method_parameter_types.as_bytes().len() +
-        request.json.as_bytes().len() +
-        request.attachments.as_bytes().len();
-    stream.write_i32(len as i32).await?;
-    stream.write_all(request.dubbo_protocol_version.as_bytes()).await?;
-    stream.write_u8(LINE_BREAK).await?;
-    stream.write(request.service_name.as_bytes()).await?;
-    stream.write_u8(LINE_BREAK).await?;
-    stream.write(request.service_version.as_bytes()).await?;
-    stream.write_u8(LINE_BREAK).await?;
-    stream.write(request.method_name.as_bytes()).await?;
-    stream.write_u8(LINE_BREAK).await?;
-    stream.write(request.method_parameter_types.as_bytes()).await?;
-    stream.write_u8(LINE_BREAK).await?;
-    stream.write(request.json.as_bytes()).await?;
-    stream.write_u8(LINE_BREAK).await?;
-    stream.write(request.attachments.as_bytes()).await?;
-    stream.write_u8(LINE_BREAK).await?;
-    return stream.flush().await;
+    stream.write_i32(body.len() as i32).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await
 }
 
 fn handle_resp(share:Arc<Share>, mut read:OwnedReadHalf) -> JoinHandle<()> {
-    return tokio::spawn(async move {
+    tokio::spawn(async move {
         let mut buffer = BytesMut::with_capacity(64 * 1024);
 
         loop {
-            if 0 == read.read_buf(&mut buffer).await.unwrap() {
+            let n = match read.read_buf(&mut buffer).await {
+                Ok(n) => n,
+                Err(e) => {
+                    warn!("read error, local:{}, remote:{}, err:{}", share.local_address, share.remote_address, e);
+                    break;
+                }
+            };
+            debug!("handle_resp: read {} bytes from {}", n, share.remote_address);
+            if n == 0 {
                 if buffer.is_empty() {
-                    println!("conn close, local:{}, remote:{}", share.local_address, share.remote_address);
+                    debug!("conn close, local:{}, remote:{}", share.local_address, share.remote_address);
                 } else {
-                    println!("connection reset by peer, local:{}, remote:{}", share.local_address, share.remote_address);
-                    while let Some(resp) = parse_resp(&mut buffer, share.clone()) {
+                    warn!("connection reset by peer, local:{}, remote:{}", share.local_address, share.remote_address);
+                    while let Some(resp) = parse_resp(&mut buffer) {
                         if let Err(e) = share.framework_share.protocol_sender.send(resp).await {
-                            println!("resp send fail:{}", e);
+                            warn!("resp send fail:{}", e);
                         }
                     }
                 }
                 break;
             }
 
-            while let Some(resp) = parse_resp(&mut buffer, share.clone()) {
-                *share.last_read_time.write().await.deref_mut() = Utc::now().timestamp_millis();
+            while let Some(resp) = parse_resp(&mut buffer) {
+                *share.last_read_time.write().await.deref_mut() = now_millis();
                 if let Err(e) = share.framework_share.protocol_sender.send(resp).await {
-                    println!("resp send fail:{}", e);
+                    warn!("resp send fail:{}", e);
                 }
             }
         }
         if let Err(e) = share.framework_share.protocol_sender.send(ProtocolEvent::ConnectionRemoteClosed(share.remote_address.clone(), share.local_address.clone())).await {
-            println!("resp send fail:{}", e);
+            warn!("resp send fail:{}", e);
         }
-    });
+    })
 }
 
 
-fn parse_resp(buffer:&mut BytesMut, share:Arc<Share>) -> Option<ProtocolEvent> {
-    let mut buf = Cursor::new(&buffer[..]);
-    if buf.get_ref().len() < 16 {
-        return None;
-    }
-    if buf.get_u8() != MAGIC_HIGH && buf.get_u8() != MAGIC_LOW {
-        for i in 1..buf.get_ref().len()-1 {
-            if buf.get_ref()[i] == MAGIC_HIGH && buf.get_ref()[i+1] == MAGIC_LOW {
-                buffer.advance(i);
-                return parse_resp(buffer, share);
+// Response result type constants (raw byte values, not ASCII)
+const RESPONSE_WITH_EXCEPTION: u8 = 0;
+const RESPONSE_VALUE: u8 = 1;
+const RESPONSE_NULL_VALUE: u8 = 2;
+const RESPONSE_WITH_EXCEPTION_WITH_ATTACHMENTS: u8 = 3;
+const RESPONSE_VALUE_WITH_ATTACHMENTS: u8 = 4;
+const RESPONSE_NULL_VALUE_WITH_ATTACHMENTS: u8 = 5;
+
+fn parse_resp(buffer:&mut BytesMut) -> Option<ProtocolEvent> {
+    loop {
+        debug!("parse_resp: called with {} bytes", buffer.len());
+        if buffer.len() < 16 {
+            return None;
+        }
+
+        if buffer[0] != MAGIC_HIGH || buffer[1] != MAGIC_LOW {
+            match find_magic(buffer) {
+                None => {
+                    debug!("parse_resp: magic not found in {} bytes, first 16: {:02x?}", buffer.len().min(16), &buffer[..buffer.len().min(16)]);
+                    let keep = if buffer.len() > 0 && *buffer.last().unwrap() == MAGIC_HIGH { 1 } else { 0 };
+                    let discard = buffer.len() - keep;
+                    buffer.advance(discard);
+                    return None;
+                }
+                Some(pos) => {
+                    debug!("parse_resp: magic found at pos {}, discarding {} bytes", pos, pos);
+                    buffer.advance(pos);
+                }
             }
         }
-        buffer.advance(buf.get_ref().len()-1);
-        return parse_resp(buffer, share);
-    }
-    let header3 = buf.get_u8();
-    let status = buf.get_u8();
-    let request_id = buf.get_i64();
-    let len = buf.get_i32() as usize;
-    let total_len = len + 16;
-    if buf.get_ref().len() < total_len {
-        return None;
-    }
 
-    if header3 == 0xa2 {
-        if len == 2 && buf.get_u16() == 0x0152 {
-            println!("remote close");
+        let (flag, status, request_id, len, total_len) = {
+            let mut buf = Cursor::new(&buffer[2..]);
+            let flag = buf.get_u8();
+            let status = buf.get_u8();
+            let request_id = buf.get_i64();
+            let len = buf.get_i32() as usize;
+            (flag, status, request_id, len, 16 + len)
+        };
+
+        debug!("parse_resp: flag=0x{:02x}, status={}, request_id={}, body_len={}, total_len={}, buf_len={}", flag, status, request_id, len, total_len, buffer.len());
+        if buffer.len() < total_len {
+            debug!("parse_resp: incomplete packet, need {} bytes but have {}", total_len, buffer.len());
+            return None;
+        }
+
+        // Skip request packets (bit 7 of flag = 1)
+        if flag & 0x80 != 0 {
+            debug!("parse_resp: skip request packet, flag=0x{:02x}, request_id={}", flag, request_id);
             buffer.advance(total_len);
-            return Some(ProtocolEvent::ConnectionRemoteClosing(share.remote_address.clone(), share.local_address.clone()));
-        } else {
-            buffer.advance(2);
-            return parse_resp(buffer, share);
+            continue;
         }
+
+        let serialization_id = flag & 0x1f;
+        if serialization_id != 0x06 {
+            warn!("parse_resp: unsupported serialization id={}, flag=0x{:02x}, request_id={}, len={}, skipping", serialization_id, flag, request_id, total_len);
+        }
+
+        buffer.advance(16);
+        let body = buffer.split_to(len).freeze();
+        return parse_resp_body(body, status, request_id);
+    }
+}
+
+fn parse_resp_body(body: Bytes, status: u8, request_id: i64) -> Option<ProtocolEvent> {
+    if body.is_empty() {
+        return None;
     }
 
-    if header3 != 0x06 {
-        buffer.advance(2);
-        return parse_resp(buffer, share);
-    }
+    // Dubbo fastjson encodes result type as ASCII digit ('0'-'5'), not raw byte
+    // Format: <type_digit>\n<content>, skip the \n separator after the type
+    let return_value_type = body[0] - b'0';
+    let rest = if body.len() > 1 && body[1] == LINE_BREAK { body.slice(2..) } else { body.slice(1..) };
 
-    let return_value_type = buf.get_u8();
-    if return_value_type == 0x35 {
-        let r =  Some(ProtocolEvent::Resp(Response{
-            status,
-            request_id,
-            json: None,
-            attachments: Some(std::string::String::from_utf8(buf.get_ref()[18..total_len-1].to_vec()).unwrap()),
-            err: None,
-        }));
-        buffer.advance(total_len);
-        return r;
-    } else if return_value_type == 0x34 {
-        for i in 18..total_len {
-            if buf.get_ref()[i] == LINE_BREAK {
-                let resp = Response{
-                    status,
-                    request_id,
-                    json: Some(std::string::String::from_utf8(buf.get_ref()[18..i].to_vec()).unwrap()),
-                    attachments: Some(std::string::String::from_utf8(buf.get_ref()[i+1..total_len-1].to_vec()).unwrap()),
-                    err: None,
-                };
-                buffer.advance(total_len);
-                return Some(ProtocolEvent::Resp(resp));
-            }
+    match return_value_type {
+        RESPONSE_NULL_VALUE => {
+            Some(ProtocolEvent::Resp(Response {
+                status,
+                request_id,
+                json: None,
+                attachments: None,
+                err: None,
+            }))
         }
-        buffer.advance(2);
-        return parse_resp(buffer, share);
-    }  else if return_value_type == 0x33 {
-        for i in 18..total_len {
-            if buf.get_ref()[i] == LINE_BREAK {
-                let resp = Response{
-                    status,
-                    request_id,
-                    json: None,
-                    attachments: Some(std::string::String::from_utf8(buf.get_ref()[i+1..total_len-1].to_vec()).unwrap()),
-                    err: Some(std::string::String::from_utf8(buf.get_ref()[18..i].to_vec()).unwrap()),
-                };
-                buffer.advance(total_len);
-                return Some(ProtocolEvent::Resp(resp));
-            }
+        RESPONSE_VALUE => {
+            let value = trim_line_break(rest);
+            Some(ProtocolEvent::Resp(Response {
+                status,
+                request_id,
+                json: Some(value),
+                attachments: None,
+                err: None,
+            }))
         }
-        buffer.advance(2);
-        return parse_resp(buffer, share);
+        RESPONSE_WITH_EXCEPTION => {
+            let err = trim_line_break(rest);
+            Some(ProtocolEvent::Resp(Response {
+                status,
+                request_id,
+                json: None,
+                attachments: None,
+                err: Some(err),
+            }))
+        }
+        RESPONSE_NULL_VALUE_WITH_ATTACHMENTS => {
+            let attachments = split_two_parts(rest).1;
+            Some(ProtocolEvent::Resp(Response {
+                status,
+                request_id,
+                json: None,
+                attachments: Some(attachments),
+                err: None,
+            }))
+        }
+        RESPONSE_VALUE_WITH_ATTACHMENTS => {
+            let (value, attachments) = split_two_parts(rest);
+            Some(ProtocolEvent::Resp(Response {
+                status,
+                request_id,
+                json: Some(value),
+                attachments: Some(attachments),
+                err: None,
+            }))
+        }
+        RESPONSE_WITH_EXCEPTION_WITH_ATTACHMENTS => {
+            let (err, attachments) = split_two_parts(rest);
+            Some(ProtocolEvent::Resp(Response {
+                status,
+                request_id,
+                json: None,
+                attachments: Some(attachments),
+                err: Some(err),
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Find the position of magic number 0xDABB in buffer
+fn find_magic(buf: &BytesMut) -> Option<usize> {
+    let data = &buf[..];
+    if data.len() < 2 {
+        return None;
+    }
+    for i in 0..data.len() - 1 {
+        if data[i] == MAGIC_HIGH && data[i + 1] == MAGIC_LOW {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Trim trailing \n from FastJSON body. Returns a Bytes slice (zero-copy).
+fn trim_line_break(data: Bytes) -> Bytes {
+    if data.last() == Some(&LINE_BREAK) {
+        data.slice(..data.len() - 1)
     } else {
-        buffer.advance(2);
-        return parse_resp(buffer, share);
+        data
+    }
+}
+
+/// Split body into two parts separated by \n. Returns Bytes slices (zero-copy).
+fn split_two_parts(data: Bytes) -> (Bytes, Bytes) {
+    // Data may end with trailing \n, trim it first
+    let data = if data.last() == Some(&LINE_BREAK) {
+        data.slice(..data.len() - 1)
+    } else {
+        data
+    };
+    if let Some(pos) = data.iter().position(|&b| b == LINE_BREAK) {
+        (data.slice(..pos), data.slice(pos + 1..))
+    } else {
+        (data, Bytes::new())
     }
 }
 
 #[derive(Debug)]
 pub enum ClientEvent {
     Req(Request),
-    CheckTimeout,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self._event_handle.abort();
+        self._resp_handle.abort();
+    }
 }

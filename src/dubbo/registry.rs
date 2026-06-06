@@ -1,156 +1,107 @@
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
-use dashmap::{DashMap, DashSet};
-use tokio::task::JoinHandle;
-use crate::dubbo::url::Url;
-use serde_derive::{Serialize, Deserialize};
-use tokio::sync::mpsc::Receiver;
-use tokio::time::sleep;
-use crate::dubbo::framework::{FrameworkShare, RegistryConfig};
-use crate::util;
-use crate::util::http_utils::get_json;
-use crate::util::utils::convert;
+
+use nacos_sdk::api::naming::{NamingChangeEvent, NamingEventListener, NamingService, NamingServiceBuilder};
+use nacos_sdk::api::props::ClientProps;
+use tokio::sync::mpsc::Sender;
+
+use crate::dubbo::protocol::ProtocolEvent;
+use crate::dubbo::url::ServiceConfig;
+use crate::error::AppError;
+use crate::util::utils;
 use crate::Result;
 
+const DEFAULT_NACOS_GROUP: &str = "DEFAULT_GROUP";
 
 pub struct NacosRegistry {
-    share : Arc<RegistryShare>,
-    event_handle: JoinHandle<()>,
-    handle: JoinHandle<()>,
-}
-
-struct RegistryShare {
-    framework_share: Arc<FrameworkShare>,
-    registry_address: String,
-    namespace: String,
-    all_services :DashSet<ServiceConfig>,
-    all_address:DashMap<String, Url>,
+    naming_service: NamingService,
+    nacos_group: String,
 }
 
 impl NacosRegistry {
+    pub async fn new(config: RegistryConfig) -> Result<NacosRegistry> {
+        let client_props = ClientProps::new()
+            .server_addr(&config.registry_address)
+            .namespace(&config.namespace)
+            .auth_username(&config.username)
+            .auth_password(&config.password);
 
-    pub fn new(config:RegistryConfig, receiver:Receiver<RegistryEvent>, framework_share: Arc<FrameworkShare>) -> NacosRegistry {
-        let share = Arc::new(RegistryShare {
-            framework_share,
-            registry_address: config.registry_address,
-            namespace: config.namespace,
-            all_services: DashSet::new(),
-            all_address: DashMap::new(),
+        let naming_service = NamingServiceBuilder::new(client_props)
+            .enable_auth_plugin_http()
+            .build()
+            .await
+            .map_err(|e| AppError::Registry(format!("failed to build NamingService: {}", e)))?;
+
+        Ok(NacosRegistry {
+            naming_service,
+            nacos_group: DEFAULT_NACOS_GROUP.to_string(),
+        })
+    }
+
+    pub async fn subscribe(&self, service: &ServiceConfig, protocol_sender: Sender<ProtocolEvent>) {
+        let service_name = service.nacos_service_name();
+        log::info!("subscribing: service_name={}, nacos_group={}, unique_name={}", service_name, self.nacos_group, service.service_unique_name);
+        let unique_name = service.service_unique_name.clone();
+        let listener = Arc::new(InstanceChangeListener {
+            service_unique_name: unique_name,
+            protocol_sender,
         });
 
-        let handle = handle_registry(share.clone());
-        let event_handle = handle_event(share.clone(), receiver);
-
-        NacosRegistry {
-            share,
-            event_handle,
-            handle,
+        if let Err(e) = self.naming_service.subscribe(
+            service_name,
+            Some(self.nacos_group.clone()),
+            Vec::new(),
+            listener,
+        ).await {
+            log::error!("subscribe service {} fail: {}", service.service_unique_name, e);
+        } else {
+            log::info!("subscribe ok: {}", service.service_unique_name);
         }
     }
 }
 
-
-fn handle_event(share:Arc<RegistryShare>, mut receiver:Receiver<RegistryEvent>) -> JoinHandle<()> {
-    return tokio::spawn(async move {
-        loop {
-            let option = receiver.recv().await;
-            match option {
-                None => break,
-                Some(event) => {
-                    match event {
-                        RegistryEvent::AddService(service_config) => {
-                            share.all_services.insert(service_config);
-                        },
-                    }
-                }
-            }
-        }
-    });
+struct InstanceChangeListener {
+    service_unique_name: String,
+    protocol_sender: Sender<ProtocolEvent>,
 }
 
-fn handle_registry(share:Arc<RegistryShare>) -> JoinHandle<()> {
-    return tokio::spawn(async move {
-        loop {
-            sleep(Duration::from_millis(1000)).await;
-            let mut all_address:HashMap<String, Url> = HashMap::with_capacity(128);
-            let _service_url_map: HashMap<String, Vec<Arc<Url>>> = HashMap::with_capacity(256);
-
-            for service in share.all_services.iter() {
-                let result = get_hosts(share.clone(), &service).await;
-                match result {
-                    Err(e) => println!("get service {}:{}:{} instance list fail:{}", service.service_name, service.service_version, service.group, e),
-                    Ok(hosts) => {
-                        for host in hosts.iter() {
-                            handle_all_service(host, &mut all_address);
-                        }
-                    }
-                }
+impl NamingEventListener for InstanceChangeListener {
+    fn event(&self, event: Arc<NamingChangeEvent>) {
+        let instances = match &event.instances {
+            Some(instances) => instances,
+            None => {
+                log::warn!("received event with no instances for {}", self.service_unique_name);
+                return;
             }
+        };
 
+        log::info!("received {} instances for {}, healthy: {}", instances.len(), self.service_unique_name, instances.iter().filter(|i| i.healthy).count());
 
-            for (address, _url) in all_address.into_iter() {
-                let _option = share.all_address.get_mut(&address);
+        let urls: Vec<Arc<crate::dubbo::url::Url>> = instances.iter()
+            .filter(|i| i.healthy)
+            .map(|i| {
+                Arc::new(crate::dubbo::url::Url {
+                    address: format!("{}:{}", i.ip, i.port),
+                    ip: i.ip.clone(),
+                    port: i.port as u16,
+                    timeout: utils::opt_parse(i.metadata.get("timeout"), 60000),
+                    token: None,
+                })
+            })
+            .collect();
+
+        let sender = self.protocol_sender.clone();
+        let service_unique_name = self.service_unique_name.clone();
+        tokio::spawn(async move {
+            if let Err(e) = sender.send(ProtocolEvent::ServiceUrlCheck(service_unique_name, urls)).await {
+                log::error!("send ServiceUrlCheck fail: {}", e);
             }
-        }
-    });
-}
-
-fn handle_all_service(host: &Host, all_address:&mut HashMap<String, Url>) {
-    let address = format!("{}:{}", host.ip, host.port);
-    let option = all_address.get_mut(&address);
-    match option {
-        None => {
-            let url = Url {
-                address: address.clone(),
-                ip: host.ip.clone(),
-                port: host.port,
-                timeout: util::utils::convert(host.metadata.get("timeout"), 60000),
-                token: None,
-            };
-            all_address.insert(address, url);
-        },
-        Some(url) => {
-            let timeout:u64 = convert(host.metadata.get("timeout"), 60000);
-            if timeout < url.timeout {
-                url.timeout = timeout;
-            }
-        },
+        });
     }
 }
 
-
-async fn get_hosts(share:Arc<RegistryShare>, service:&ServiceConfig) -> Result<Vec<Host>>  {
-    let uri = format!("{}/nacos/v1/ns/instance/list?serviceName=providers:{}:{}:{}&namespaceId={}&healthyOnly=true",
-                      share.registry_address, service.service_name, service.service_version, service.group, share.namespace);
-    let value = get_json(&uri).await?;
-    let response: InstanceListResponse = serde_json::from_value(value)?;
-    return Ok(response.hosts);
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct InstanceListResponse {
-    hosts: Vec<Host>
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct Host {
-    pub ip:String,
-    pub port: u16,
-    pub metadata: HashMap<String, String>,
-}
-
-
-
-pub enum RegistryEvent {
-    AddService(ServiceConfig),
-}
-
-
-#[derive(Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-pub struct ServiceConfig {
-    pub service_name: String,
-    pub service_version: String,
-    pub group: String,
-    pub service_unique_name: String,
+pub struct RegistryConfig {
+    pub registry_address: String,
+    pub namespace: String,
+    pub username: String,
+    pub password: String,
 }

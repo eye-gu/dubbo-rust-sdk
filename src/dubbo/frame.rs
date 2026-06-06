@@ -1,15 +1,14 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-
+use bytes::Bytes;
 
 
 #[derive(Debug)]
 pub struct Response {
     pub status: u8,
     pub request_id: i64,
-    pub json: Option<String>,
-    pub attachments: Option<String>,
-    pub err: Option<String>,
+    pub json: Option<Bytes>,
+    pub attachments: Option<Bytes>,
+    pub err: Option<Bytes>,
 }
 
 
@@ -23,23 +22,25 @@ pub fn request_id() -> i64 {
 #[derive(Debug)]
 pub struct Request {
     pub request_id: i64,
-    pub dubbo_protocol_version: Arc<String>,
-    pub service_name: Arc<String>,
-    pub service_version: Arc<String>,
-    pub method_name: Arc<String>,
-    pub method_parameter_types: Arc<String>,
-    pub json: Arc<String>,
-    pub attachments: Arc<String>,
+    pub dubbo_protocol_version: String,
+    pub service_name: String,
+    pub service_version: String,
+    pub method_name: String,
+    pub method_parameter_types: String,
+    pub json: String,
+    pub attachments: String,
+    pub service_unique_name: String,
 }
 
 impl Request {
-    pub(crate) fn new(dubbo_protocol_version: Arc<String>,
-                      service_name: Arc<String>,
-                      service_version: Arc<String>,
-                      method_name: Arc<String>,
-                      method_parameter_types: Arc<String>,
-                      json: Arc<String>,
-                      attachments: Arc<String>) -> Request {
+    pub(crate) fn new(dubbo_protocol_version: String,
+                      service_name: String,
+                      service_version: String,
+                      method_name: String,
+                      method_parameter_types: String,
+                      json: String,
+                      attachments: String,
+                      service_unique_name: String) -> Request {
         Request {
             request_id: request_id(),
             dubbo_protocol_version,
@@ -49,6 +50,7 @@ impl Request {
             method_parameter_types,
             json,
             attachments,
+            service_unique_name,
         }
     }
 }

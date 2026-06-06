@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-pub fn convert<T:FromStr>(option:Option<&String>, default:T) -> T {
+pub fn opt_parse<T:FromStr>(option:Option<&String>, default:T) -> T {
     return match option {
         Some(s) => {
             match s.parse() {
