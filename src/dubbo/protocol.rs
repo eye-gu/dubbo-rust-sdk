@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use dashmap::{DashMap, mapref::entry::Entry};
@@ -71,9 +72,16 @@ impl DubboProtocol {
         }
         debug!("protocol: request sent, waiting for response, request_id={}", req_id);
 
-        let resp = rx.await.map_err(|_| AppError::Custom(
-            "response channel closed".to_string(),
-        ))?;
+        let resp = tokio::time::timeout(
+            Duration::from_millis(url.timeout),
+            rx,
+        )
+        .await
+        .map_err(|_| {
+            self.share.request_id_map.remove(&req_id);
+            AppError::Custom(format!("request timeout, request_id={}", req_id))
+        })?
+        .map_err(|_| AppError::Custom("response channel closed".to_string()))?;
 
         debug!("protocol: response received, request_id={}, status={}", req_id, resp.status);
         if let Some(err) = &resp.err {
