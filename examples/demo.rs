@@ -1,38 +1,38 @@
-use dubbo_rust_sdk::dubbo::framework::{Framework, FrameworkConfig, RegistryConfig};
-use dubbo_rust_sdk::dubbo::url::{InterfaceConfig, ServiceConfig};
+use dubbo_rust_sdk::dubbo::Dubbo;
+use dubbo_rust_sdk::config::{ReferenceConfig, RegistryConfig};
 
 #[tokio::main]
 async fn main() {
     env_logger::Builder::from_default_env()
         .filter_level(log::LevelFilter::Debug)
         .init();
-    let config = FrameworkConfig {
-        dubbo_protocol_version: "2.0.2".to_string(),
-        registry_config: RegistryConfig {
-            registry_address: "127.0.0.1:8848".to_string(),
-            namespace: "public".to_string(),
-            username: "nacos".to_string(),
-            password: "nacos".to_string(),
-        },
+
+    let mut dubbo = Dubbo::new();
+
+    dubbo.add_registry("default", RegistryConfig {
+        protocol: "nacos".to_string(),
+        address: "127.0.0.1:8848".to_string(),
+        namespace: "public".to_string(),
+        username: "nacos".to_string(),
+        password: "nacos".to_string(),
+    }).await.expect("failed to add registry");
+
+    let config = ReferenceConfig {
+        interface_name: "com.example.dubbo2.api.GreetingService".to_string(),
+        version: "1.0.0".to_string(),
+        group: "group".to_string(),
+        ..Default::default()
     };
 
-    let service_config = ServiceConfig::with_group(
-        "com.example.dubbo2.api.GreetingService",
-        "1.0.0",
-        "group",
-    );
-
-    let interface = InterfaceConfig {
-        service: service_config,
-        method_name: "sayHello".to_string(),
-        method_parameter_types: "Lcom/example/dubbo2/api/GreetingRequest;".to_string(),
-    };
-
-    let framework = Framework::new(config).await.expect("failed to init framework");
-    framework.add_api(&interface).await.expect("add api fail");
+    dubbo.subscribe(&config).await.expect("subscribe fail");
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
-    match framework.send(&interface, "{\"name\":\"ggg\"}".to_string()).await {
+    match dubbo.send(
+        &config,
+        "sayHello",
+        "Lcom/example/dubbo2/api/GreetingRequest;",
+        "{\"name\":\"ggg\"}".to_string(),
+    ).await {
         Ok(resp) => {
             println!("response status: {}", resp.status);
             if let Some(json) = &resp.json {
