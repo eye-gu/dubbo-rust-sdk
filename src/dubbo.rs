@@ -54,6 +54,7 @@ impl Dubbo {
 
         let mut url = Url::new("dubbo", "", 0, &config.interface_name);
         url.set_param("version".to_string(), config.version.clone());
+        url.set_param("group".to_string(), config.group.clone());
 
         let protocol_sender = self.protocol.sender();
         let listener: Arc<dyn NotifyListener> = Arc::new(ProtocolNotifyListener {
