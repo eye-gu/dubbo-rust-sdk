@@ -4,7 +4,7 @@ use dubbo_rust_sdk::config::{ReferenceConfig, RegistryConfig};
 #[tokio::main]
 async fn main() {
     env_logger::Builder::from_default_env()
-        .filter_level(log::LevelFilter::Debug)
+        .filter_level(log::LevelFilter::Info)
         .init();
 
     let mut dubbo = Dubbo::new();

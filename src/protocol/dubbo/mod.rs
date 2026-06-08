@@ -1,23 +1,21 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use dashmap::{DashMap, mapref::entry::Entry};
-use rand::RngExt;
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
 
 use async_trait::async_trait;
 use crate::common::url::Url;
+use crate::common::node::Node;
 use crate::remoting::dubbo::{DubboClient, ProtocolEvent};
 use crate::remoting::exchange::{Request, Response};
 use crate::protocol::{Protocol, Result};
 use crate::protocol::invoker::Invoker;
+use crate::protocol::invocation::Invocation;
 use crate::protocol::exporter::Exporter;
 use crate::error::AppError;
 use crate::remoting::Client;
-use log::warn;
 
 pub struct DubboProtocol {
     share: Arc<ProtocolShare>,
@@ -26,9 +24,26 @@ pub struct DubboProtocol {
 
 pub struct ProtocolShare {
     clients: DashMap<String, Arc<DubboClient>>,
-    pub service_url_map: DashMap<String, Vec<Arc<Url>>>,
     pub request_id_map: DashMap<i64, tokio::sync::oneshot::Sender<Response>>,
     pub protocol_sender: tokio::sync::mpsc::Sender<ProtocolEvent>,
+}
+
+impl ProtocolShare {
+    pub async fn get_or_create_client(&self, url: &Url) -> Result<Arc<DubboClient>> {
+        let address = url.address();
+        if let Some(client) = self.clients.get(&address) {
+            return Ok(Arc::clone(client.value()));
+        }
+        let client = DubboClient::connect(address.clone(), url.timeout(), self.protocol_sender.clone()).await?;
+        let client = Arc::new(client);
+        match self.clients.entry(address) {
+            Entry::Occupied(e) => Ok(Arc::clone(e.get())),
+            Entry::Vacant(e) => {
+                e.insert(Arc::clone(&client));
+                Ok(client)
+            }
+        }
+    }
 }
 
 impl DubboProtocol {
@@ -36,7 +51,6 @@ impl DubboProtocol {
         let (tx, rx) = tokio::sync::mpsc::channel(32);
         let share = Arc::new(ProtocolShare {
             clients: DashMap::new(),
-            service_url_map: DashMap::new(),
             request_id_map: DashMap::with_capacity(1024),
             protocol_sender: tx,
         });
@@ -48,27 +62,80 @@ impl DubboProtocol {
     pub fn sender(&self) -> tokio::sync::mpsc::Sender<ProtocolEvent> {
         self.share.protocol_sender.clone()
     }
+}
 
-    pub async fn send_request(&self, req: Request) -> Result<Response> {
-        let service_key = &req.service_unique_name;
-        let urls = self.share.service_url_map.get(service_key)
-            .filter(|urls| !urls.is_empty())
-            .ok_or_else(|| AppError::Custom(format!("service not found: {}", service_key)))?;
+#[async_trait]
+impl Protocol for DubboProtocol {
+    async fn export(&self, _invoker: Arc<dyn Invoker>) -> Result<Arc<dyn Exporter>> {
+        todo!("DubboProtocol::export not implemented")
+    }
 
-        let idx = rand::rng().random_range(0..urls.len());
-        let url = urls[idx].clone();
-        let client = self.get_or_create_client(&url).await?;
+    async fn refer(&self, url: Url) -> Result<Arc<dyn Invoker>> {
+        // Eagerly connect to the provider
+        let _ = self.share.get_or_create_client(&url).await?;
+        Ok(Arc::new(DubboInvoker {
+            url,
+            share: self.share.clone(),
+        }))
+    }
+
+    fn destroy(&self) {
+        self.event_handle.abort();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DubboInvoker — one invoker per provider URL, does the actual RPC call
+// ---------------------------------------------------------------------------
+
+pub struct DubboInvoker {
+    url: Url,
+    share: Arc<ProtocolShare>,
+}
+
+impl Node for DubboInvoker {
+    fn get_url(&self) -> &Url {
+        &self.url
+    }
+
+    fn is_available(&self) -> bool {
+        self.share.clients.contains_key(&self.url.address())
+    }
+
+    fn destroy(&self) {
+        self.share.clients.remove(&self.url.address());
+    }
+}
+
+#[async_trait]
+impl Invoker for DubboInvoker {
+    async fn invoke(&self, invocation: &dyn Invocation) -> Result<Response> {
+        let service_unique_name = build_service_unique_name(&self.url);
+        let attachments_json = build_attachments(invocation, &self.url);
+
+        let request = Request::new(
+            "2.0.2".to_string(),
+            self.url.path.clone(),
+            self.url.get_param_or_default("version", "1.0.0"),
+            invocation.method_name().to_string(),
+            invocation.parameter_types().to_string(),
+            invocation.arguments().to_string(),
+            attachments_json,
+            service_unique_name,
+        );
+
+        let client = self.share.get_or_create_client(&self.url).await?;
 
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let req_id = req.request_id;
-        self.share.request_id_map.insert(req.request_id, tx);
+        let req_id = request.request_id;
+        self.share.request_id_map.insert(req_id, tx);
 
-        if let Err(e) = client.send(req).await {
+        if let Err(e) = client.send(request).await {
             self.share.request_id_map.remove(&req_id);
             return Err(e);
         }
 
-        let resp = tokio::time::timeout(Duration::from_millis(url.timeout()), rx)
+        let resp = tokio::time::timeout(Duration::from_millis(self.url.timeout()), rx)
             .await
             .map_err(|_| {
                 self.share.request_id_map.remove(&req_id);
@@ -81,38 +148,37 @@ impl DubboProtocol {
         }
         Ok(resp)
     }
+}
 
-    async fn get_or_create_client(&self, url: &Url) -> Result<Arc<DubboClient>> {
-        let address = url.address();
-        if let Some(client) = self.share.clients.get(&address) {
-            return Ok(Arc::clone(client.value()));
-        }
-        let client = DubboClient::connect(address.clone(), url.timeout(), self.share.protocol_sender.clone()).await?;
-        let client = Arc::new(client);
-        match self.share.clients.entry(address) {
-            Entry::Occupied(e) => Ok(Arc::clone(e.get())),
-            Entry::Vacant(e) => {
-                e.insert(Arc::clone(&client));
-                Ok(client)
-            }
-        }
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn build_service_unique_name(url: &Url) -> String {
+    let version = url.get_param_or_default("version", "1.0.0");
+    let group = url.get_param_or_default("group", "");
+    if group.is_empty() {
+        format!("{}:{}", url.path, version)
+    } else {
+        format!("{}:{}:{}", group, url.path, version)
     }
 }
 
-#[async_trait]
-impl Protocol for DubboProtocol {
-    async fn export(&self, _invoker: Arc<dyn Invoker>) -> Result<Arc<dyn Exporter>> {
-        todo!("DubboProtocol::export not implemented")
+fn build_attachments(invocation: &dyn Invocation, url: &Url) -> String {
+    let mut map = serde_json::Map::new();
+    map.insert("path".into(), serde_json::Value::String(url.path.clone()));
+    map.insert("version".into(), serde_json::Value::String(url.get_param_or_default("version", "1.0.0")));
+    map.insert("group".into(), serde_json::Value::String(url.get_param_or_default("group", "")));
+    map.insert("interface".into(), serde_json::Value::String(url.path.clone()));
+    for (k, v) in invocation.attachments() {
+        map.insert(k.clone(), serde_json::Value::String(v.clone()));
     }
-
-    async fn refer(&self, _url: Url) -> Result<Arc<dyn Invoker>> {
-        todo!("DubboProtocol::refer not implemented")
-    }
-
-    fn destroy(&self) {
-        self.event_handle.abort();
-    }
+    serde_json::Value::Object(map).to_string()
 }
+
+// ---------------------------------------------------------------------------
+// Event handling (runs in a background task)
+// ---------------------------------------------------------------------------
 
 fn handle_event(share: Arc<ProtocolShare>, mut protocol_receiver: Receiver<ProtocolEvent>) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -134,7 +200,7 @@ fn handle_event(share: Arc<ProtocolShare>, mut protocol_receiver: Receiver<Proto
                                         request_id: request.request_id,
                                         json: None,
                                         attachments: None,
-                                        err: Some(Bytes::from(err.to_string())),
+                                        err: Some(bytes::Bytes::from(err.to_string())),
                                     });
                                 }
                             }
@@ -142,36 +208,8 @@ fn handle_event(share: Arc<ProtocolShare>, mut protocol_receiver: Receiver<Proto
                         ProtocolEvent::ConnectionRemoteClosed(remote_address, _local_address) => {
                             share.clients.remove(&remote_address);
                         }
-                        ProtocolEvent::ServiceUrlCheck(service, new_urls) => {
-                            let new_addresses: HashSet<String> = new_urls.iter()
-                                .map(|u| u.address())
-                                .collect();
-                            let old_addresses: HashSet<String> = share.clients.iter()
-                                .map(|e| e.key().clone())
-                                .collect();
-
-                            for url in &new_urls {
-                                let addr = url.address();
-                                if !old_addresses.contains(&addr) {
-                                    match DubboClient::connect(
-                                        addr.clone(),
-                                        url.timeout(),
-                                        share.protocol_sender.clone(),
-                                    ).await {
-                                        Ok(client) => { share.clients.insert(addr, Arc::new(client)); }
-                                        Err(e) => warn!("connect to {} fail: {}", addr, e),
-                                    }
-                                }
-                            }
-                            for addr in old_addresses.difference(&new_addresses) {
-                                share.clients.remove(addr);
-                            }
-                            if new_urls.is_empty() {
-                                share.service_url_map.remove(&service);
-                            } else {
-                                share.service_url_map.insert(service, new_urls);
-                            }
-                        }
+                        // URL management moved to RegistryDirectory; ignore legacy events
+                        ProtocolEvent::ServiceUrlCheck(_, _) => {}
                     }
                 }
                 None => break,

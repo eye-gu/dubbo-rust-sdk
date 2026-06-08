@@ -1,26 +1,36 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use dashmap::DashMap;
+
 use crate::common::url::Url;
 use crate::config::{ReferenceConfig, RegistryConfig};
+use crate::cluster::directory::registry::RegistryDirectory;
+use crate::cluster::{failover, get_cluster, get_loadbalance};
+use crate::filter::{chain::build_invoker_chain, get_filters};
 use crate::protocol::dubbo::DubboProtocol;
-use crate::registry::{Registry, NotifyListener, ServiceEvent};
+use crate::protocol::invoker::Invoker;
+use crate::protocol::invocation::RpcInvocation;
+use crate::registry::Registry;
 use crate::registry::nacos::{NacosRegistry, NacosRegistryConfig};
-use crate::remoting::dubbo::ProtocolEvent;
-use crate::remoting::exchange::{Request, Response};
+use crate::remoting::exchange::Response;
 
 pub struct Dubbo {
-    dubbo_protocol_version: String,
     registries: HashMap<String, Arc<dyn Registry>>,
-    protocol: DubboProtocol,
+    protocol: Arc<DubboProtocol>,
+    cluster_invokers: DashMap<String, Arc<dyn Invoker>>,
 }
 
 impl Dubbo {
     pub fn new() -> Self {
+        // Register built-in extensions
+        crate::cluster::random::register();
+        failover::register();
+
         Self {
-            dubbo_protocol_version: "2.0.2".to_string(),
             registries: HashMap::new(),
-            protocol: DubboProtocol::new(),
+            protocol: Arc::new(DubboProtocol::new()),
+            cluster_invokers: DashMap::new(),
         }
     }
 
@@ -40,32 +50,53 @@ impl Dubbo {
         Ok(())
     }
 
-    /// Subscribe to a service via registry. Discovered instances are pushed to the protocol
-    /// for connection management.
-    pub async fn subscribe(&self, config: &ReferenceConfig) -> crate::registry::Result<()> {
+    /// Subscribe to a service via registry. Creates the full invocation chain:
+    /// FilterChain → ClusterInvoker → Directory → LoadBalance → DubboInvoker
+    pub async fn subscribe(&self, ref_config: &ReferenceConfig) -> crate::registry::Result<()> {
         let registry = self.registries.get("default")
             .ok_or_else(|| crate::error::AppError::Registry("no registry configured".to_string()))?;
 
-        let service_unique_name = if config.group.is_empty() {
-            format!("{}:{}", config.interface_name, config.version)
+        let service_key = build_service_key(ref_config);
+
+        let mut url = Url::new("dubbo", "", 0, &ref_config.interface_name);
+        url.set_param("version".to_string(), ref_config.version.clone());
+        url.set_param("group".to_string(), ref_config.group.clone());
+
+        // Directory bridges registry notifications to invoker list
+        let directory = Arc::new(RegistryDirectory::new(
+            registry.clone(),
+            self.protocol.clone(),
+            url,
+        ));
+        directory.subscribe().await?;
+
+        // Select LoadBalance from registry by config
+        let loadbalance = get_loadbalance(&ref_config.loadbalance)
+            .ok_or_else(|| crate::error::AppError::Custom(
+                format!("no loadbalance registered for: {}", ref_config.loadbalance)
+            ))?;
+
+        // Select Cluster from registry by config, then build invocation chain
+        let cluster_ctor = get_cluster(&ref_config.cluster)
+            .ok_or_else(|| crate::error::AppError::Custom(
+                format!("no cluster registered for: {}", ref_config.cluster)
+            ))?;
+        let cluster = cluster_ctor(loadbalance);
+        let cluster_invoker = cluster.join(directory).await;
+
+        // Build filter chain around cluster invoker
+        let filters = get_filters(&ref_config.filters);
+        let invoker = if filters.is_empty() {
+            cluster_invoker
         } else {
-            format!("{}:{}:{}", config.group, config.interface_name, config.version)
+            build_invoker_chain(cluster_invoker, filters)
         };
 
-        let mut url = Url::new("dubbo", "", 0, &config.interface_name);
-        url.set_param("version".to_string(), config.version.clone());
-        url.set_param("group".to_string(), config.group.clone());
-
-        let protocol_sender = self.protocol.sender();
-        let listener: Arc<dyn NotifyListener> = Arc::new(ProtocolNotifyListener {
-            service_unique_name,
-            protocol_sender,
-        });
-
-        registry.subscribe(&url, listener).await
+        self.cluster_invokers.insert(service_key, invoker);
+        Ok(())
     }
 
-    /// Send an RPC request.
+    /// Send an RPC request through the cluster invocation chain.
     pub async fn send(
         &self,
         config: &ReferenceConfig,
@@ -73,54 +104,37 @@ impl Dubbo {
         method_parameter_types: &str,
         json: String,
     ) -> crate::Result<Response> {
-        let service_unique_name = if config.group.is_empty() {
-            format!("{}:{}", config.interface_name, config.version)
-        } else {
-            format!("{}:{}:{}", config.group, config.interface_name, config.version)
-        };
+        let service_key = build_service_key(config);
 
-        let attachments = build_attachments(config);
+        let cluster_invoker = self.cluster_invokers.get(&service_key)
+            .ok_or_else(|| crate::error::AppError::Custom(format!("service not subscribed: {}", service_key)))?;
 
-        let request = Request::new(
-            self.dubbo_protocol_version.clone(),
-            config.interface_name.clone(),
-            config.version.clone(),
+        let invocation = RpcInvocation::new(
             method_name.to_string(),
             method_parameter_types.to_string(),
             json,
-            attachments,
-            service_unique_name,
+            build_attachments_map(config),
         );
 
-        self.protocol.send_request(request).await
-            .map_err(|e| crate::error::AppError::Custom(e.to_string()))
+        cluster_invoker.invoke(&invocation).await
     }
 }
 
-fn build_attachments(config: &ReferenceConfig) -> String {
-    let mut map = serde_json::Map::new();
-    map.insert("path".into(), serde_json::Value::String(config.interface_name.clone()));
-    map.insert("version".into(), serde_json::Value::String(config.version.clone()));
-    map.insert("group".into(), serde_json::Value::String(config.group.clone()));
-    map.insert("interface".into(), serde_json::Value::String(config.interface_name.clone()));
-    serde_json::Value::Object(map).to_string()
-}
-
-/// Bridges registry NotifyListener events to ProtocolEvent::ServiceUrlCheck
-struct ProtocolNotifyListener {
-    service_unique_name: String,
-    protocol_sender: tokio::sync::mpsc::Sender<ProtocolEvent>,
-}
-
-#[async_trait::async_trait]
-impl NotifyListener for ProtocolNotifyListener {
-    async fn notify(&self, event: ServiceEvent) {
-        let urls: Vec<Arc<Url>> = event.urls.into_iter().map(Arc::new).collect();
-        if let Err(e) = self.protocol_sender.send(ProtocolEvent::ServiceUrlCheck(
-            self.service_unique_name.clone(),
-            urls,
-        )).await {
-            log::error!("send ServiceUrlCheck fail: {}", e);
-        }
+fn build_service_key(config: &ReferenceConfig) -> String {
+    if config.group.is_empty() {
+        format!("{}:{}", config.interface_name, config.version)
+    } else {
+        format!("{}:{}:{}", config.group, config.interface_name, config.version)
     }
+}
+
+fn build_attachments_map(config: &ReferenceConfig) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    map.insert("path".to_string(), config.interface_name.clone());
+    map.insert("interface".to_string(), config.interface_name.clone());
+    map.insert("version".to_string(), config.version.clone());
+    if !config.group.is_empty() {
+        map.insert("group".to_string(), config.group.clone());
+    }
+    map
 }
